@@ -16,7 +16,7 @@ namespace pitch
 pub enum Phase {
     Idle
     Playing { until: u64 }
-    /// Sing: waiting for the voice. Listen: waiting for an answer.
+    /// Sing: waiting for the sound. Listen: waiting for an answer.
     Waiting
     /// Sing: the note was held. The next one starts at `until`.
     Held { until: u64 }
@@ -45,6 +45,14 @@ pub const HOLD_MS: u32 = 1000
 /// Ignore the microphone this long after playback, so the speaker cannot score points.
 priv const ECHO_MS: u64 = 300
 priv const PAUSE_MS: u64 = 1400
+/// Readings averaged into the pitch shown: 400 ms, at least two cycles of any usual vibrato.
+priv const CENTRE: u64 = 20
+/// Readings further than this from the centre belong to another note, not to vibrato.
+priv const NEW_NOTE: f32 = 180.0
+/// Another note replaces the centre after this many readings.
+priv const MOVED: u32 = 4
+/// Shorter dropouts are bridged.
+priv const BRIDGE: u32 = 5
 
 pub struct Trainer {
     pub mode: Mode = .Sing
@@ -52,14 +60,12 @@ pub struct Trainer {
     pub tolerance: Tolerance = .Normal
     pub level: Level = .Four
     pub phase: Phase = .Idle
-    /// The note to sing, or the first note of the interval.
+    /// The note to match, or the first note of the interval.
     pub target: u32 = 60
     /// The interval to recognise, in semitones.
     pub semis: u32 = 7
-    /// The current smoothed deviation, when a voice is heard.
+    /// How far the centre of the sound is from the note, when there is one. Vibrato averages out.
     pub cents: Option<f32> = .None
-    /// The note being sung.
-    pub sung: Option<u32> = .None
     /// Progress towards `HOLD_MS`.
     pub held_ms: u32 = 0
     /// Average deviation over the last held note.
@@ -69,6 +75,11 @@ pub struct Trainer {
     pub streak: u32 = 0
     priv trace: [Option<f32>; 120] = [Option<f32>.None; 120]
     priv trace_at: u64 = 0
+    /// Recent readings in cents, newest at `recent_n - 1`.
+    priv recent: [f32; 20] = [0.0; 20]
+    priv recent_n: u64 = 0
+    priv away: u32 = 0
+    priv silent: u32 = 0
     priv sum: f32 = 0.0
     priv count: u32 = 0
     priv deaf_until: u64 = 0
@@ -142,9 +153,39 @@ priv fn random(mut t: Trainer, n: u64) -> u64 {
     (x >> 16) % n
 }
 
-priv fn clear_voice(mut t: Trainer) {
+/// Drops the current sound.
+priv fn forget(mut t: Trainer) {
     t.cents = .None
-    t.sung = .None
+    t.recent_n = 0
+    t.away = 0
+    t.silent = 0
+}
+
+priv fn remember(mut t: Trainer, cents: f32) {
+    if t.recent_n == CENTRE {
+        for i in 1..CENTRE { t.recent[i - 1] = t.recent[i] }
+        t.recent_n -= 1
+    }
+    t.recent[t.recent_n] = cents
+    t.recent_n += 1
+}
+
+/// The average of the recent readings, fading at both ends so that cycles cancel out even when a
+/// fraction of one is in view.
+priv fn centre(t: Trainer) -> f32 {
+    let n = t.recent_n.to_f32()
+    let sum: f32 = 0.0
+    let weights: f32 = 0.0
+    for i in 0..t.recent_n {
+        let s = std.f32.sin(3.1415927 * (i.to_f32() + 0.5) / n)
+        sum += t.recent[i] * s * s
+        weights += s * s
+    }
+    sum / weights
+}
+
+priv fn clear_voice(mut t: Trainer) {
+    forget(mut t)
     t.held_ms = 0
     t.sum = 0.0
     t.count = 0
@@ -243,19 +284,32 @@ pub fn Trainer.tick(mut t: Trainer, now: u64) {
 /// Takes one 20 ms pitch reading.
 pub fn Trainer.hear(mut t: Trainer, hz: Option<f32>, now: u64) {
     if t.mode != .Sing || !(t.phase is .Waiting) || now < t.deaf_until { return }
+    let steady = true
     if hz is .Some(f) {
+        t.silent = 0
         let raw = cents_off(f, t.target)
-        // Smooth vibrato and jitter, but jump with real note changes.
-        let c = if t.cents is .Some(old) && std.f32.abs(raw - old) < 80.0 { old + (raw - old) * 0.5 } else { raw }
-        t.cents = .Some(c)
-        t.sung = .Some(std.f32.round(midi_of(f)).to_u32())
+        if t.cents is .Some(c) {
+            // Compare in the centre's octave, so a wrong-octave reading changes nothing.
+            raw += 1200.0 * std.f32.round((c - raw) / 1200.0)
+            if std.f32.abs(raw - c) > NEW_NOTE {
+                t.away += 1
+                steady = false
+                if t.away >= MOVED { forget(mut t); raw = cents_off(f, t.target) }
+            } else { t.away = 0 }
+        }
+        if steady || t.away == 0 {
+            remember(mut t, raw)
+            t.cents = .Some(centre(t))
+        }
     } else {
-        t.cents = .None
-        t.sung = .None
+        t.silent += 1
+        steady = false
+        if t.silent > BRIDGE { forget(mut t); t.silent = BRIDGE + 1 }
     }
     t.trace[t.trace_at] = t.cents
     t.trace_at = (t.trace_at + 1) % TRACE
 
+    if t.cents is .Some(_) && !steady { return } // too soon to tell
     if t.in_tune() {
         t.held_ms += HOP_MS
         t.sum += t.cents ?? 0.0

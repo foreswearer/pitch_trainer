@@ -10,6 +10,6 @@ Package {
     ffi: Ffi {
         symbols: ["pt_*"]
         common: Link { c_sources: ["audio.c"], c_flags: ["-std=c17", "-Wall"] }
-        windows: Link { libs: ["winmm"] }
+        windows: Link { libs: ["winmm", "ole32"] }
     }
 }

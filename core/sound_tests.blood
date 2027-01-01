@@ -1,0 +1,79 @@
+/// Synthetic instruments and vibrato, from samples to score.
+namespace pitch
+
+priv const TAU64: f64 = 6.283185307179586
+
+/// `secs` of a note whose partials have the given strengths. `stretch` is string stiffness, `decay` the
+/// fade per second, and the pitch swings `depth` cents either way `rate` times a second.
+fn instrument(hz: f32, secs: f32, partials: [f64], stretch: f64, decay: f64, depth: f64, rate: f64) -> Vec<f32> {
+    let n = (secs * 48000.0).to_u64()
+    let out = Vec.with_capacity<f32>(n)
+    let phase: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / 48000.0
+        let y: f64 = 0.0
+        for k in 0..partials.len() {
+            let h = (k + 1).to_f64()
+            y += partials[k] * std.f64.sin(TAU64 * phase * h * std.f64.sqrt(1.0 + stretch * h * h))
+        }
+        out.push((y * 0.1 * std.f64.exp(-decay * t)).to_f32())
+        phase += hz.to_f64() * std.f64.exp2(depth * std.f64.sin(TAU64 * rate * t) / 1200.0) / 48000.0
+    }
+    out
+}
+
+/// Plays `x` to a trainer waiting for `target`; returns it with the widest deviation shown after 0.5 s.
+fn perform(target: u32, tolerance: Tolerance, x: [f32]) -> (Trainer, f32) {
+    let t = Trainer { target, tolerance, phase: .Waiting }
+    let tracker = Tracker.new()
+    let now: u64 = 0
+    let widest: f32 = 0.0
+    tracker.push(x) { hz =>
+        now += 20
+        t.hear(hz, now)
+        if now > 500 && t.phase is .Waiting {
+            if t.cents is .Some(c) { widest = std.num.max<f32>(widest, std.f32.abs(c)) }
+        }
+    }
+    (t, widest)
+}
+
+test "vibrato reads as its centre and scores" {
+    for depth in [30.0f64, 60.0, 100.0] {
+        for rate in [5.0f64, 5.5, 6.0, 7.0] {
+            let x = instrument(hz_of(57), 3.0, [1.0, 0.6, 0.5, 0.3, 0.2], 0.0, 0.0, depth, rate)
+            let (t, widest) = perform(57, .Normal, x)
+            assert widest < 15.0
+            assert t.right == 1
+        }
+    }
+}
+
+test "vibrato around the wrong note still fails" {
+    let x = instrument(hz_of(57) * std.f32.exp2(45.0 / 1200.0), 3.0, [1.0, 0.6, 0.5], 0.0, 0.0, 60.0, 5.5)
+    let (t, _) = perform(57, .Normal, x)
+    assert t.right == 0
+}
+
+test "instruments from low bass to high violin score" {
+    let piano: Vec<f64> = [1.0, 0.7, 0.5, 0.35, 0.25, 0.15]
+    let thin: Vec<f64> = [0.15, 1.0, 0.8, 0.6, 0.3] // small microphones lose the fundamental
+    for midi in [28u32, 33, 40, 52, 64, 76, 88, 95] {
+        let (a, _) = perform(midi, .Normal, instrument(hz_of(midi), 2.0, piano, 0.0003, 1.5, 0.0, 0.0))
+        let (b, _) = perform(midi, .Normal, instrument(hz_of(midi), 2.0, thin, 0.0, 0.5, 0.0, 0.0))
+        assert a.right == 1 && b.right == 1
+    }
+}
+
+test "a quiet instrument is heard" {
+    let x = instrument(hz_of(57), 2.0, [0.02, 0.012, 0.01], 0.0, 0.3, 0.0, 0.0)
+    let (t, _) = perform(57, .Normal, x)
+    assert t.right == 1
+}
+
+test "moving to another note is followed within a third of a second" {
+    let t = Trainer { target: 57, phase: .Waiting }
+    for i in 0u64..40 { t.hear(.Some(hz_of(62)), i * 20) }
+    for i in 40u64..56 { t.hear(.Some(hz_of(57)), i * 20) }
+    assert t.in_tune()
+}

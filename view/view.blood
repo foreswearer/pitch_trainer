@@ -70,11 +70,11 @@ fn segments(mut v: ui.View<pitch.Act>, key: str, names: [str], at: u64, w: f32, 
     }
 }
 
-/// The sentence under the note: what to do, or how the voice compares.
+/// The sentence under the note: what to do, or how the sound compares.
 fn advice(s: Screen) -> str {
     let t = s.trainer
     match t.phase {
-        .Idle => "Hear a note, then sing it back"
+        .Idle => "Hear a note, then sing or play it"
         .Playing { .. } => "Listen…"
         .Held { .. } => {
             let c = std.f32.round(t.average).to_i32()
@@ -85,7 +85,7 @@ fn advice(s: Screen) -> str {
         _ => {
             if s.mic == .Denied { return "Allow the microphone in your settings" }
             if s.mic == .Missing { return "No microphone found" }
-            let .Some(c) = t.cents else { return "Sing and hold the note" }
+            let .Some(c) = t.cents else { return "Sing or play it, and hold" }
             let off = std.f32.round(std.f32.abs(c)).to_u32()
             if t.in_tune() { return "In tune, keep holding" }
             let way = if c < 0.0 { "flat, go higher" } else { "sharp, go lower" }
@@ -94,7 +94,7 @@ fn advice(s: Screen) -> str {
     }
 }
 
-/// The note inside a ring that fills while the voice stays in tune.
+/// The note inside a ring that fills while the sound stays in tune.
 fn note_ring(mut v: ui.View<pitch.Act>, s: Screen, size: f32) {
     let t = s.trainer
     let done = t.phase is .Held { .. }
@@ -121,7 +121,7 @@ fn lane_y(cents: f32, mid: f32) -> f32 {
     mid - std.num.clamp<f32>(cents, -150.0, 150.0) / 150.0 * (mid - 8.0)
 }
 
-/// The last seconds of the voice against the note: the centre line is the target, the band is the tolerance.
+/// The last seconds of the sound against the note: the centre line is the target, the band is the tolerance.
 fn trace(mut v: ui.View<pitch.Act>, s: Screen, w: f32, h: f32) {
     let t = s.trainer
     let st = v.style(ui.Style { radius: 12.0, bg: .Some(raised()), clip_children: true })
@@ -203,7 +203,7 @@ pub fn draw(s: Screen, mut v: ui.View<pitch.Act>) {
     let root = v.style(ui.Style { bg: .Some(bg()) })
     v.scroll("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.col("page", ui.Box { gap: 14.0, pad: ui.Insets { left: side, right: side, top: s.top + 16.0, bottom: s.bottom + 16.0 } }) { mut v =>
-            segments(mut v, "mode", ["Sing", "Intervals"], if t.mode == .Sing { 0 } else { 1 }, w, 48.0) { i =>
+            segments(mut v, "mode", ["Match", "Intervals"], if t.mode == .Sing { 0 } else { 1 }, w, 48.0) { i =>
                 .SetMode { mode: if i == 0 { .Sing } else { .Listen } }
             }
             let score = if t.total == 0 { "No answers yet" } else { "${t.right} of ${t.total} right, ${t.streak} in a row" }

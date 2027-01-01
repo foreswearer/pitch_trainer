@@ -1,12 +1,12 @@
 # Pitch Trainer
 
-An ear and voice trainer for Windows and Android, written in [Blood](https://github.com/anomalyco/blood).
+An ear, voice and instrument trainer for Windows and Android, written in [Blood](https://github.com/anomalyco/blood).
 
-**Sing.** The app plays a note. Sing it back, in any octave, and hold it in tune for a second. The ring fills while you are on the note, and the trace shows how far off you are in cents. Choose ±50, ±25 or ±10 cents.
+**Match.** The app plays a note. Sing or play it back, in any octave, and hold it in tune for a second. The ring fills while you are on the note, and the trace shows how far the centre of your note is off, in cents; vibrato averages out. Choose ±50, ±25 or ±10 cents.
 
 **Intervals.** The app plays two rising notes. Name the interval, from a choice of 4, 8 or 12.
 
-Audio is analysed on the device and never stored or sent. Scores last until you close the app. Use headphones if your speaker is loud.
+It follows one note at a time, from E1 to C7, not chords. Audio is analysed on the device and never stored or sent. Scores last until you close the app. Use headphones if your speaker is loud.
 
 ## Get it
 
@@ -37,7 +37,7 @@ blood test              # no device needed
 |---|---|
 | `core` | Notes, tones, pitch tracking and both exercises, with no device access |
 | `view` | The screen, shared by both apps |
-| `host` | The microphone and speaker: waveIn/waveOut on Windows, AAudio on Android |
+| `host` | The microphone and speaker: WASAPI and waveOut on Windows, AAudio on Android |
 | `desktop` | The Windows window and loop |
 | `android` | The Android library and activity |
 | `scripts` | Builds, and the smoke tests CI runs on a Windows machine and an Android emulator |

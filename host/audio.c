@@ -1,5 +1,5 @@
 // Microphone and speaker as mono 48 kHz floats, polled from one thread.
-// Windows uses waveIn/waveOut, Android uses AAudio; other systems report no microphone.
+// Windows uses WASAPI and waveOut, Android uses AAudio; other systems report no microphone.
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -15,15 +15,19 @@ void pt_hush(void);
 
 #if defined(_WIN32)
 
+#define COBJMACROS
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 
-enum { BUFS = 16, BUF_FRAMES = 480 }; // 10 ms each
+static const GUID clsid_enumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+static const GUID iid_enumerator = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
+static const GUID iid_client = {0x726778CD, 0xF60A, 0x4EDA, {0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA}};
+static const GUID iid_capture = {0xC8ADBD64, 0xE71E, 0x48A0, {0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}};
 
-static HWAVEIN mic;
-static WAVEHDR mic_hdr[BUFS];
-static int16_t mic_pcm[BUFS][BUF_FRAMES];
-static size_t mic_next, mic_used;
+static IAudioClient2 *mic;
+static IAudioCaptureClient *mic_data;
 
 static HWAVEOUT out_dev;
 static WAVEHDR out_hdr;
@@ -40,53 +44,80 @@ static WAVEFORMATEX pcm16(void) {
     return f;
 }
 
+// `raw` skips the speech clean-up that Windows and drivers apply, which removes sustained
+// instrument notes as if they were noise. Not every device offers it.
+static HRESULT mic_start(IMMDevice *dev, BOOL raw) {
+    HRESULT hr = IMMDevice_Activate(dev, &iid_client, CLSCTX_ALL, NULL, (void **)&mic);
+    if (SUCCEEDED(hr) && raw) {
+        AudioClientProperties p = {0};
+        p.cbSize = sizeof p;
+        p.eCategory = AudioCategory_Other;
+        p.Options = AUDCLNT_STREAMOPTIONS_RAW;
+        hr = IAudioClient2_SetClientProperties(mic, &p);
+    }
+    WAVEFORMATEX f = {0};
+    f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    f.nChannels = 1;
+    f.nSamplesPerSec = RATE;
+    f.wBitsPerSample = 32;
+    f.nBlockAlign = 4;
+    f.nAvgBytesPerSec = RATE * 4;
+    const REFERENCE_TIME buffer = 2000000; // 200 ms in 100 ns units
+    if (SUCCEEDED(hr))
+        hr = IAudioClient2_Initialize(mic, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, buffer, 0, &f, NULL);
+    if (SUCCEEDED(hr)) hr = IAudioClient2_GetService(mic, &iid_capture, (void **)&mic_data);
+    if (SUCCEEDED(hr)) hr = IAudioClient2_Start(mic);
+    if (FAILED(hr)) pt_mic_close();
+    return hr;
+}
+
 int32_t pt_mic_open(void) {
     if (mic) return MIC_OK;
-    if (waveInGetNumDevs() == 0) return MIC_MISSING;
-    WAVEFORMATEX f = pcm16();
-    if (waveInOpen(&mic, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-        mic = NULL;
-        return MIC_DENIED; // a device exists, so the privacy setting or another app blocks it
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); // harmless when the window already did
+    IMMDeviceEnumerator *all = NULL;
+    IMMDevice *dev = NULL;
+    HRESULT hr = CoCreateInstance(&clsid_enumerator, NULL, CLSCTX_ALL, &iid_enumerator, (void **)&all);
+    if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eCapture, eConsole, &dev);
+    if (SUCCEEDED(hr)) {
+        hr = mic_start(dev, TRUE);
+        if (FAILED(hr) && hr != E_ACCESSDENIED) hr = mic_start(dev, FALSE);
     }
-    memset(mic_hdr, 0, sizeof mic_hdr);
-    mic_next = mic_used = 0;
-    for (int i = 0; i < BUFS; i++) {
-        mic_hdr[i].lpData = (LPSTR)mic_pcm[i];
-        mic_hdr[i].dwBufferLength = sizeof mic_pcm[i];
-        if (waveInPrepareHeader(mic, &mic_hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR ||
-            waveInAddBuffer(mic, &mic_hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-            pt_mic_close();
-            return MIC_MISSING;
-        }
-    }
-    if (waveInStart(mic) != MMSYSERR_NOERROR) {
-        pt_mic_close();
-        return MIC_MISSING;
-    }
-    return MIC_OK;
+    if (dev) IMMDevice_Release(dev);
+    if (all) IMMDeviceEnumerator_Release(all);
+    return SUCCEEDED(hr) ? MIC_OK : hr == E_ACCESSDENIED ? MIC_DENIED : MIC_MISSING;
 }
 
 void pt_mic_close(void) {
-    if (!mic) return;
-    waveInReset(mic);
-    for (int i = 0; i < BUFS; i++) waveInUnprepareHeader(mic, &mic_hdr[i], sizeof(WAVEHDR));
-    waveInClose(mic);
+    if (mic_data) IAudioCaptureClient_Release(mic_data);
+    if (mic) {
+        IAudioClient2_Stop(mic);
+        IAudioClient2_Release(mic);
+    }
+    mic_data = NULL;
     mic = NULL;
 }
 
 int64_t pt_mic_read(float *out, size_t cap) {
     if (!mic) return -1;
     size_t n = 0;
-    while (n < cap && (mic_hdr[mic_next].dwFlags & WHDR_DONE)) {
-        WAVEHDR *h = &mic_hdr[mic_next];
-        size_t have = h->dwBytesRecorded / 2;
-        while (n < cap && mic_used < have) out[n++] = (float)mic_pcm[mic_next][mic_used++] / 32768.0f;
-        if (mic_used < have) break;
-        mic_used = 0;
-        mic_next = (mic_next + 1) % BUFS;
-        if (waveInAddBuffer(mic, h, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) return -1;
+    for (;;) {
+        BYTE *data;
+        UINT32 frames;
+        DWORD flags;
+        HRESULT hr = IAudioCaptureClient_GetBuffer(mic_data, &data, &frames, &flags, NULL, NULL);
+        if (hr == AUDCLNT_S_BUFFER_EMPTY) return (int64_t)n;
+        if (FAILED(hr)) return -1;
+        if (frames > cap - n && n > 0) { // leave it for the next call
+            IAudioCaptureClient_ReleaseBuffer(mic_data, 0);
+            return (int64_t)n;
+        }
+        size_t take = frames < cap ? frames : cap;
+        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset(out + n, 0, take * sizeof(float));
+        else memcpy(out + n, data, take * sizeof(float));
+        n += take;
+        if (FAILED(IAudioCaptureClient_ReleaseBuffer(mic_data, frames))) return -1;
     }
-    return (int64_t)n;
 }
 
 void pt_hush(void) {
@@ -151,7 +182,7 @@ int32_t pt_mic_open(void) {
     if (mic) return MIC_OK;
     AAudioStreamBuilder *b = builder(AAUDIO_DIRECTION_INPUT);
     if (!b) return MIC_MISSING;
-    // This preset skips the gain control and noise suppression that distort sung notes.
+    // This preset skips the gain control and noise suppression that distort held notes.
     AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION);
     AAudioStreamBuilder_setBufferCapacityInFrames(b, RATE / 5);
     mic = start(b);

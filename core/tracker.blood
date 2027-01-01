@@ -1,15 +1,16 @@
 /// Turns microphone samples into pitch readings: a sliding window over the YIN detector.
 namespace pitch
 
-/// Lowest and highest pitch tracked: about C2 to B5.
-priv const MIN_HZ: f32 = 62.0
-priv const MAX_HZ: f32 = 1000.0
-priv const WINDOW: u64 = 2048
+/// Lowest and highest pitch tracked: from a bass guitar's low E to C7.
+priv const MIN_HZ: f32 = 39.0
+priv const MAX_HZ: f32 = 2200.0
+priv const WINDOW: u64 = 1280
 /// A new reading every 20 ms.
 priv const HOP: u64 = 960
-priv const MIN_CLARITY: f32 = 0.8
-/// Quieter than this (-50 dBFS) is room noise.
-priv const MIN_RMS: f32 = 0.003
+/// Stiff strings and wide vibrato are less exactly periodic than a steady voice.
+priv const MIN_CLARITY: f32 = 0.65
+/// Quieter than this (-60 dBFS) is room noise. Unprocessed microphones record softly.
+priv const MIN_RMS: f32 = 0.001
 
 pub struct Tracker {
     priv det: audio.YinDetector
@@ -29,7 +30,7 @@ priv fn rms(x: [f32]) -> f32 {
     std.f32.sqrt(sum / x.len().to_f32())
 }
 
-/// Adds samples and calls `got` once per 20 ms hop: the sung pitch in Hz, or `.None` for silence and noise.
+/// Adds samples and calls `got` once per 20 ms hop: the pitch in Hz, or `.None` for silence and noise.
 pub fn Tracker.push(mut t: Tracker, x: [f32], got: |Option<f32>| -> ()) {
     for s in x { t.buf.push(s) }
     let span = t.det.span()

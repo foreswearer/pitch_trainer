@@ -1,7 +1,7 @@
 /// `pitch_trainer`: the desktop app. Built for Windows; the Linux build runs without audio.
 Package {
     name: "pitch_trainer"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "pitch_trainer.main"
     caps: []
     deps: [

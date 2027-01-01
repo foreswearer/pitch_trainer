@@ -131,12 +131,12 @@ test "strict refuses what normal accepts" {
     }
 }
 
-test "a short breath costs progress but does not reset it" {
+test "a short dropout costs nothing, a pause loses progress" {
     let (t, now) = listening(.Normal)
     let hz = hz_of(t.target)
     sing(mut t, mut now, .Some(hz), 30)
     sing(mut t, mut now, .None, 3)
-    assert t.held_ms == 480
+    assert t.held_ms == 600
     sing(mut t, mut now, .None, 20)
     assert t.held_ms == 0
 }
