@@ -1,0 +1,49 @@
+/// Turns microphone samples into pitch readings: a sliding window over the YIN detector.
+namespace pitch
+
+/// Lowest and highest pitch tracked: about C2 to B5.
+priv const MIN_HZ: f32 = 62.0
+priv const MAX_HZ: f32 = 1000.0
+priv const WINDOW: u64 = 2048
+/// A new reading every 20 ms.
+priv const HOP: u64 = 960
+priv const MIN_CLARITY: f32 = 0.8
+/// Quieter than this (-50 dBFS) is room noise.
+priv const MIN_RMS: f32 = 0.003
+
+pub struct Tracker {
+    priv det: audio.YinDetector
+    priv buf: Vec<f32> = []
+}
+
+pub fn Tracker.new() -> Tracker {
+    Tracker { det: audio.YinDetector.new(SAMPLE_RATE, MIN_HZ, MAX_HZ, WINDOW) }
+}
+
+/// Forgets buffered audio, so nothing recorded before now affects the next reading.
+pub fn Tracker.reset(mut t: Tracker) { t.buf.clear() }
+
+priv fn rms(x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for s in x { sum += s * s }
+    std.f32.sqrt(sum / x.len().to_f32())
+}
+
+/// Adds samples and calls `got` once per 20 ms hop: the sung pitch in Hz, or `.None` for silence and noise.
+pub fn Tracker.push(mut t: Tracker, x: [f32], got: |Option<f32>| -> ()) {
+    for s in x { t.buf.push(s) }
+    let span = t.det.span()
+    let at: u64 = 0
+    while t.buf.len() - at >= span {
+        let view = t.buf.view_of()[at..(at + span)]
+        let heard: Option<f32> = .None
+        if rms(view) >= MIN_RMS {
+            if t.det.detect(view) is .Some(r) {
+                if r.clarity >= MIN_CLARITY { heard = .Some(r.hz) }
+            }
+        }
+        got(heard)
+        at += HOP
+    }
+    if at > 0 { t.buf = t.buf.slice(at, t.buf.len()) }
+}

@@ -1,0 +1,33 @@
+/// Equal-tempered notes as MIDI numbers (A4 = 69 = 440 Hz).
+namespace pitch
+
+pub const A4_HZ: f32 = 440.0
+
+priv const NAMES: [str; 12] = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"]
+
+/// The frequency of a MIDI note.
+pub fn hz_of(midi: u32) -> f32 {
+    A4_HZ * std.f32.exp2((midi.to_f32() - 69.0) / 12.0)
+}
+
+/// `hz` as a fractional MIDI number: 69.5 is a quarter tone above A4.
+pub fn midi_of(hz: f32) -> f32 {
+    69.0 + 12.0 * std.f32.log2(hz / A4_HZ)
+}
+
+/// The note name without its octave.
+pub fn class_name(midi: u32) -> str { NAMES[(midi % 12).to_u64()].clone() }
+
+/// The note name with its octave: 60 is C4.
+pub fn full_name(midi: u32) -> str {
+    let octave = (midi / 12).to_i64() - 1
+    "${class_name(midi)}$octave"
+}
+
+/// Cents from `target` to `hz` in the nearest octave, in [-600, 600). Singers match a reference
+/// in whichever octave is comfortable, so only the pitch class counts.
+pub fn cents_off(hz: f32, target: u32) -> f32 {
+    let semis = midi_of(hz) - target.to_f32()
+    let folded = semis - 12.0 * std.f32.floor((semis + 6.0) / 12.0)
+    folded * 100.0
+}

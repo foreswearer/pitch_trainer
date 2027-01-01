@@ -1,0 +1,258 @@
+/// The trainer's screen: a question on top, feedback in the middle, controls within thumb reach.
+namespace pitch.view
+
+@derive(Copy, Eq, Show)
+pub enum Mic {
+    Ready
+    /// The system or the user refused access.
+    Denied
+    /// No working input device.
+    Missing
+}
+
+/// Everything the screen shows.
+pub struct Screen {
+    pub trainer: pitch.Trainer = pitch.Trainer.new()
+    pub mic: Mic = .Ready
+    /// The host's clock in milliseconds, used to time button presses.
+    pub now: u64 = 0
+    /// Space the system bars cover.
+    pub top: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
+// Amber means off the note, mint means in tune; nothing else uses those colours.
+fn bg() -> ui.Color { ui.Color.from_rgb(0x14161B, 1.0) }
+fn raised() -> ui.Color { ui.Color.from_rgb(0x20242C, 1.0) }
+fn chosen() -> ui.Color { ui.Color.from_rgb(0x3A4150, 1.0) }
+fn paper() -> ui.Color { ui.Color.from_rgb(0xF2EEE5, 1.0) }
+fn muted() -> ui.Color { ui.Color.from_rgb(0xA3A7B2, 1.0) }
+fn amber() -> ui.Color { ui.Color.from_rgb(0xF0B34A, 1.0) }
+fn mint() -> ui.Color { ui.Color.from_rgb(0x6FDCA4, 1.0) }
+
+fn label(mut v: ui.View<pitch.Act>, key: str, text: str, w: f32, size: f32, face: u8, ink: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(ink) })
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, st)
+}
+
+/// A filled button; `ink` and `fill` carry its meaning.
+fn push(mut v: ui.View<pitch.Act>, key: str, text: str, w: f32, h: f32, ink: ui.Color, fill: ui.Color, act: pitch.Act) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 12.0
+        bg: .Some(fill)
+        hover_bg: .Some(ui.Color.mix_srgb(fill, paper(), 0.08))
+        pressed_bg: .Some(ui.Color.mix_srgb(fill, paper(), 0.18))
+        color: .Some(ink)
+    })
+    v.button_box(key, text, .Fixed { pt: w }, .Fixed { pt: h }, st, act)
+}
+
+/// One row of exclusive choices.
+fn segments(mut v: ui.View<pitch.Act>, key: str, names: [str], at: u64, w: f32, h: f32, pick: |u64| -> pitch.Act) {
+    let item = (w - 6.0) / names.len().to_f32()
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(raised()) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(3.0), style: st }) { mut v =>
+        for i in 0..names.len() {
+            let on = i == at
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                radius: 9.0
+                bg: .Some(if on { chosen() } else { raised() })
+                hover_bg: .Some(chosen())
+                color: .Some(if on { paper() } else { muted() })
+            })
+            v.button_box(names[i], names[i], .Fixed { pt: item }, .Fill, st, pick(i))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+/// The sentence under the note: what to do, or how the voice compares.
+fn advice(s: Screen) -> str {
+    let t = s.trainer
+    match t.phase {
+        .Idle => "Hear a note, then sing it back"
+        .Playing { .. } => "Listen…"
+        .Held { .. } => {
+            let c = std.f32.round(t.average).to_i32()
+            if c == 0 { return "Held, right on the note" }
+            let n = if c < 0 { -c } else { c }
+            "Held, $n cents ${if c < 0 { "flat" } else { "sharp" }} on average"
+        }
+        _ => {
+            if s.mic == .Denied { return "Allow the microphone in your settings" }
+            if s.mic == .Missing { return "No microphone found" }
+            let .Some(c) = t.cents else { return "Sing and hold the note" }
+            let off = std.f32.round(std.f32.abs(c)).to_u32()
+            if t.in_tune() { return "In tune, keep holding" }
+            let way = if c < 0.0 { "flat, go higher" } else { "sharp, go lower" }
+            if off < 100 { "$off cents $way" } else { "${(off + 50) / 100} semitones $way" }
+        }
+    }
+}
+
+/// The note inside a ring that fills while the voice stays in tune.
+fn note_ring(mut v: ui.View<pitch.Act>, s: Screen, size: f32) {
+    let t = s.trainer
+    let done = t.phase is .Held { .. }
+    let part = if done { 1.0 } else { t.held_ms.to_f32() / pitch.HOLD_MS.to_f32() }
+    v.stack("ring", ui.Box.fixed(size, size)) { mut v =>
+        v.canvas("arc", ui.Size { w: size, h: size }) { mut c, _ =>
+            let mid = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+            let r = size * 0.5 - 5.0
+            let top: f32 = -1.5707964
+            c.arc(mid, r, top, top + 6.2831855, .{ width: 6.0, ink: raised() })
+            if part > 0.0 {
+                c.arc(mid, r, top, top + 6.2831855 * part, .{ width: 6.0, ink: mint(), caps: ui.CAP_ROUND })
+            }
+        }
+        v.col("note", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+            let name = if t.phase is .Idle { "–" } else { pitch.class_name(t.target) }
+            label(mut v, "name", name, size, size * 0.38, ui.FACE_LIGHT, if done { mint() } else { paper() })
+        }
+    }
+}
+
+/// Where a deviation sits in a lane `mid * 2` high that shows a semitone and a half each way.
+fn lane_y(cents: f32, mid: f32) -> f32 {
+    mid - std.num.clamp<f32>(cents, -150.0, 150.0) / 150.0 * (mid - 8.0)
+}
+
+/// The last seconds of the voice against the note: the centre line is the target, the band is the tolerance.
+fn trace(mut v: ui.View<pitch.Act>, s: Screen, w: f32, h: f32) {
+    let t = s.trainer
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(raised()), clip_children: true })
+    v.col("trace", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("lines", ui.Size { w, h }) { mut c, _ =>
+            let mid = h * 0.5
+            let tol = t.tolerance.cents()
+            c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid), .{ width: mid * 2.0 - lane_y(tol, mid) * 2.0, ink: mint().with_alpha(0.14) })
+            c.line(ui.canvas.Pt.new(0.0, mid), ui.canvas.Pt.new(w, mid), .{ width: 1.5, ink: mint().with_alpha(0.7) })
+            let step = (w - 16.0) / (pitch.TRACE - 1).to_f32()
+            for i in 1..pitch.TRACE {
+                if t.trace_get(i - 1) is .Some(a) {
+                    if t.trace_get(i) is .Some(b) {
+                        let ink = if std.f32.abs(b) <= tol { mint() } else { amber() }
+                        let x = 8.0 + i.to_f32() * step
+                        c.line(ui.canvas.Pt.new(x - step, lane_y(a, mid)), ui.canvas.Pt.new(x, lane_y(b, mid)), .{ width: 3.0, ink, caps: ui.CAP_ROUND })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Mint for the right interval, amber for a wrong pick, once answered.
+fn answers(mut v: ui.View<pitch.Act>, s: Screen, w: f32, h: f32) {
+    let t = s.trainer
+    let all = t.level.choices()
+    let cols: u64 = if all.len() == 12 { 3 } else { 2 }
+    let rows = all.len() / cols
+    let gap: f32 = 8.0
+    let bw = (w - gap * (cols - 1).to_f32()) / cols.to_f32()
+    let bh = std.num.clamp<f32>((h - gap * (rows - 1).to_f32()) / rows.to_f32(), 44.0, 72.0)
+    v.col("answers", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap, justify: .Center }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap }) { mut v =>
+                for c in 0..cols {
+                    let semis = all[r * cols + c]
+                    let name = pitch.interval_name(semis)
+                    let (ink, fill) = match t.phase {
+                        .Answered { pick, .. } => {
+                            if semis == t.semis { (bg(), mint()) }
+                            else if semis == pick { (bg(), amber()) }
+                            else { (muted(), raised()) }
+                        }
+                        .Idle => (muted(), raised())
+                        _ => (paper(), raised())
+                    }
+                    push(mut v, name, name, bw, bh, ink, fill, .Answer { semis })
+                }
+            }
+        }
+    }
+}
+
+fn question(s: Screen) -> str {
+    let t = s.trainer
+    match t.phase {
+        .Idle => "Hear two notes, then name the interval"
+        .Playing { .. } => "Listen…"
+        .Answered { pick, .. } => {
+            let right = pitch.interval_name(t.semis)
+            if pick == t.semis { "Correct: $right" } else { "No, the answer is: $right" }
+        }
+        _ => "Which interval was that?"
+    }
+}
+
+pub fn draw(s: Screen, mut v: ui.View<pitch.Act>) {
+    let t = s.trainer
+    let vw = v.width()
+    let vh = v.height() - s.top - s.bottom
+    let w = std.num.min<f32>(vw - 40.0, 440.0)
+    let side = (vw - w) * 0.5
+    let idle = t.phase is .Idle
+    if !idle { v.key(.Escape, ui.Mods {}, .Stop) }
+
+    // What is left for the exercise once every fixed row has its height.
+    let free = std.num.max<f32>(vh - 314.0, 250.0)
+    let root = v.style(ui.Style { bg: .Some(bg()) })
+    v.scroll("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { gap: 14.0, pad: ui.Insets { left: side, right: side, top: s.top + 16.0, bottom: s.bottom + 16.0 } }) { mut v =>
+            segments(mut v, "mode", ["Sing", "Intervals"], if t.mode == .Sing { 0 } else { 1 }, w, 48.0) { i =>
+                .SetMode { mode: if i == 0 { .Sing } else { .Listen } }
+            }
+            let score = if t.total == 0 { "No answers yet" } else { "${t.right} of ${t.total} right, ${t.streak} in a row" }
+            label(mut v, "score", score, w, 14.0, ui.FACE_REGULAR, muted())
+
+            v.col("exercise", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: free }, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                match t.mode {
+                    .Sing => {
+                        let ring = std.num.clamp<f32>(free * 0.5, 110.0, 220.0)
+                        note_ring(mut v, s, ring)
+                        let ink = if t.in_tune() || t.phase is .Held { .. } { mint() } else if t.cents is .Some(_) { amber() } else { paper() }
+                        label(mut v, "advice", advice(s), w, 17.0, ui.FACE_MEDIUM, ink)
+                        v.describe_live_polite()
+                        trace(mut v, s, w, std.num.clamp<f32>(free - ring - 58.0, 70.0, 200.0))
+                    }
+                    .Listen => {
+                        label(mut v, "question", question(s), w, 20.0, ui.FACE_MEDIUM, paper())
+                        v.describe_live_polite()
+                        answers(mut v, s, w, free - 44.0)
+                    }
+                }
+            }
+
+            v.row("go", ui.Box { w: .Fixed { pt: w }, gap: 10.0 }) { mut v =>
+                if idle {
+                    push(mut v, "start", "Start", w, 52.0, bg(), paper(), .Start)
+                } else {
+                    let half = (w - 10.0) * 0.5
+                    push(mut v, "replay", "Play again", half, 52.0, paper(), chosen(), .Replay)
+                    let skip = t.phase is .Waiting || t.phase is .Playing { .. }
+                    push(mut v, "next", if skip { "Skip" } else { "Next" }, half, 52.0, bg(), paper(), .Next)
+                }
+            }
+            segments(mut v, "range", ["Low notes", "Middle", "High notes"], range_ix(t.range), w, 46.0) { i =>
+                .SetRange { range: if i == 0 { .Low } else if i == 1 { .Mid } else { .High } }
+            }
+            match t.mode {
+                .Sing => segments(mut v, "tolerance", ["±50 cents", "±25 cents", "±10 cents"], tolerance_ix(t.tolerance), w, 46.0) { i =>
+                    .SetTolerance { tolerance: if i == 0 { .Easy } else if i == 1 { .Normal } else { .Strict } }
+                }
+                .Listen => segments(mut v, "level", ["4 intervals", "8 intervals", "All 12"], level_ix(t.level), w, 46.0) { i =>
+                    .SetLevel { level: if i == 0 { .Four } else if i == 1 { .Eight } else { .Twelve } }
+                }
+            }
+        }
+    }
+}
+
+fn range_ix(r: pitch.Range) -> u64 { match r { .Low => 0, .Mid => 1, .High => 2 } }
+fn tolerance_ix(t: pitch.Tolerance) -> u64 { match t { .Easy => 0, .Normal => 1, .Strict => 2 } }
+fn level_ix(l: pitch.Level) -> u64 { match l { .Four => 0, .Eight => 1, .Twelve => 2 } }
+
+/// Applies a press at the host's current time.
+pub fn on(mut s: Screen, act: pitch.Act) { s.trainer.act(act, s.now) }

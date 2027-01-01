@@ -1,0 +1,5 @@
+/// Pitch Trainer: pure exercise logic, one shared view, native audio, and a thin host per platform.
+Workspace {
+    members: ["core", "view", "host", "desktop", "android"]
+    toolchain: "0.0.30"
+}

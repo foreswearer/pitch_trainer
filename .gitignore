@@ -1,0 +1,5 @@
+android/vendor/
+build/
+.blood/
+*.apk
+*.exe

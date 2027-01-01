@@ -1,0 +1,60 @@
+/// The screen driven by taps, without a window.
+namespace pitch.view
+
+fn step(mut scene: ui.Scene<pitch.Act>, s: Screen) {
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+fn apply(mut s: Screen, move a: pitch.Act, move c: ui.Cmds<pitch.Act>) -> ui.Cmds<pitch.Act> {
+    on(mut s, a)
+    c
+}
+
+fn tap(mut scene: ui.Scene<pitch.Act>, mut s: Screen, id: ui.Id) {
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    scene.input_with(mut s, .Down { x, y }, draw, apply)
+    scene.input_with(mut s, .Up { x, y }, draw, apply)
+    step(mut scene, s)
+}
+
+fn page() -> ui.Id { ui.key("root").child("page") }
+
+test "taps run an interval question from start to answer" {
+    let s = Screen { now: 1000 }
+    let scene = ui.Scene.open<pitch.Act>(128, 360.0, 720.0)
+    scene.prefer(.Instant)
+    step(mut scene, s)
+    tap(mut scene, mut s, page().child("mode").child("Intervals"))
+    assert s.trainer.mode == .Listen
+    tap(mut scene, mut s, page().child("go").child("start"))
+    assert s.trainer.phase is .Playing { .. }
+    s.now = 9000
+    s.trainer.tick(s.now)
+    step(mut scene, s)
+    let name = pitch.interval_name(s.trainer.semis)
+    let row: u64 = if s.trainer.semis <= 5 { 0 } else { 1 }
+    tap(mut scene, mut s, page().child("exercise").child("answers").index(row).child(name))
+    assert s.trainer.right == 1
+}
+
+test "every control fits small phones and wide windows, and stays centred" {
+    for size in [(320.0f32, 640.0f32), (360.0, 640.0), (412.0, 915.0), (1280.0, 800.0)] {
+        let (w, h) = size
+        for mode in [pitch.Mode.Sing, pitch.Mode.Listen] {
+            let s = Screen {}
+            s.trainer.act(.SetMode { mode }, 0)
+            s.trainer.act(.SetLevel { level: .Twelve }, 0)
+            let scene = ui.Scene.open<pitch.Act>(128, w, h)
+            scene.prefer(.Instant)
+            step(mut scene, s)
+            let last = page().child(if mode == .Sing { "tolerance" } else { "level" })
+            for id in [page().child("mode"), last] {
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.y >= 0.0 && r.y + r.h <= h
+                assert std.f32.abs(r.x * 2.0 + r.w - w) < 1.0
+            }
+        }
+    }
+}

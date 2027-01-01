@@ -1,0 +1,219 @@
+/// Notes, tones, tracking and both exercises, end to end without a device.
+namespace pitch
+
+fn near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) <= tol }
+
+fn sine(hz: f32, n: u64, gain: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        out.push(std.f64.sin(6.283185307179586 * hz.to_f64() * i.to_f64() / 48000.0).to_f32() * gain)
+    }
+    out
+}
+
+/// The last reading after pushing `x` in uneven chunks, as a device delivers it.
+fn track(x: [f32]) -> Option<f32> {
+    let t = Tracker.new()
+    let last: Option<f32> = .None
+    let at: u64 = 0
+    while at < x.len() {
+        let end = std.num.min<u64>(at + 441, x.len())
+        t.push(x[at..end]) { hz => last = hz }
+        at = end
+    }
+    last
+}
+
+/// A trainer waiting for a voice, with the echo guard over.
+fn listening(tolerance: Tolerance) -> (Trainer, u64) {
+    let t = Trainer { tolerance }
+    t.act(.Start, 1000)
+    let _ = t.take_sound()
+    let now: u64 = 5000
+    t.tick(now)
+    (t, now)
+}
+
+fn sing(mut t: Trainer, mut now: u64, hz: Option<f32>, hops: u64) {
+    for _ in 0..hops {
+        now += 20
+        t.hear(hz, now)
+        t.tick(now)
+    }
+}
+
+test "notes map to frequencies and names" {
+    assert near(hz_of(69), 440.0, 0.01)
+    assert near(hz_of(60), 261.626, 0.01)
+    assert near(midi_of(440.0), 69.0, 0.001)
+    assert full_name(60) == "C4"
+    assert full_name(41) == "F2"
+    assert full_name(61) == "C♯4"
+}
+
+test "cents fold to the nearest octave" {
+    assert near(cents_off(hz_of(69), 69), 0.0, 0.1)
+    assert near(cents_off(hz_of(57), 69), 0.0, 0.1)
+    assert near(cents_off(hz_of(81), 69), 0.0, 0.1)
+    assert near(cents_off(hz_of(70), 69), 100.0, 0.1)
+    assert near(cents_off(hz_of(68), 69), -100.0, 0.1)
+}
+
+test "the tracker reads every note in the singing range within 3 cents" {
+    for midi in 38u32..82 {
+        let x = sine(hz_of(midi), 9600, 0.2)
+        let .Some(hz) = track(x) else { assert false; return }
+        assert near(midi_of(hz), midi.to_f32(), 0.03)
+    }
+}
+
+test "the tracker reads our own harmonic tones without octave errors" {
+    for midi in 41u32..82 {
+        let x = render(Sound { first: midi, note_ms: 400 })
+        let .Some(hz) = track(x[0..14400]) else { assert false; return }
+        assert near(midi_of(hz), midi.to_f32(), 0.03)
+    }
+}
+
+test "silence, a faint hum and noise give no pitch" {
+    assert track(Vec.filled<f32>(9600, 0.0)) is .None
+    assert track(sine(220.0, 9600, 0.001)) is .None
+    let seed: u64 = 12345
+    let noise = Vec.with_capacity<f32>(9600)
+    for _ in 0..9600 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        noise.push((seed >> 40).to_f32() / 8388608.0 - 1.0)
+    }
+    assert track(noise) is .None
+}
+
+test "tones have the promised length and never clip" {
+    let s = Sound { first: 60, second: .Some(67), note_ms: 700 }
+    let x = render(s)
+    assert x.len() == s.duration_ms().to_u64() * 48
+    let peak: f32 = 0.0
+    for v in x { peak = std.num.max<f32>(peak, std.f32.abs(v)) }
+    assert peak > 0.3 && peak < 1.0
+    assert x[0] == 0.0 && std.f32.abs(x[x.len() - 1]) < 0.01
+}
+
+test "holding the note for a second scores, then a new note plays" {
+    let (t, now) = listening(.Normal)
+    let target = t.target
+    sing(mut t, mut now, .Some(hz_of(target) * 1.003), 49)
+    assert t.phase is .Waiting
+    sing(mut t, mut now, .Some(hz_of(target) * 1.003), 1)
+    assert t.phase is .Held { .. }
+    assert t.right == 1 && t.total == 1 && t.streak == 1
+    assert near(t.average, 5.2, 0.3)
+    now += 2000
+    t.tick(now)
+    assert t.target != target
+    assert t.take_sound() == .Some(Sound { first: t.target, note_ms: 900 })
+    assert t.take_sound() is .None
+}
+
+test "an octave below counts, a semitone off does not" {
+    let (t, now) = listening(.Easy)
+    sing(mut t, mut now, .Some(hz_of(t.target + 1)), 200)
+    assert t.right == 0 && t.held_ms == 0
+    sing(mut t, mut now, .Some(hz_of(t.target - 12)), 60)
+    assert t.right == 1
+}
+
+test "strict refuses what normal accepts" {
+    for tolerance in [Tolerance.Normal, Tolerance.Strict] {
+        let (t, now) = listening(tolerance)
+        sing(mut t, mut now, .Some(hz_of(t.target) * 1.01), 60) // 17 cents
+        assert t.right == (if tolerance == .Normal { 1 } else { 0 })
+    }
+}
+
+test "a short breath costs progress but does not reset it" {
+    let (t, now) = listening(.Normal)
+    let hz = hz_of(t.target)
+    sing(mut t, mut now, .Some(hz), 30)
+    sing(mut t, mut now, .None, 3)
+    assert t.held_ms == 480
+    sing(mut t, mut now, .None, 20)
+    assert t.held_ms == 0
+}
+
+test "the speaker cannot score points" {
+    let t = Trainer {}
+    t.act(.Start, 1000)
+    let now: u64 = 1000
+    while now < 2200 {
+        t.hear(.Some(hz_of(t.target)), now)
+        t.tick(now)
+        now += 20
+    }
+    assert t.held_ms == 0 && t.cents is .None
+}
+
+test "skipping a note counts as a miss and ends the streak" {
+    let (t, now) = listening(.Normal)
+    sing(mut t, mut now, .Some(hz_of(t.target)), 50)
+    now += 2000
+    t.tick(now)
+    t.act(.Next, now)
+    assert t.right == 1 && t.total == 2 && t.streak == 0
+}
+
+test "intervals: right answers move on, wrong ones wait" {
+    let t = Trainer { mode: .Listen }
+    t.act(.Start, 77)
+    let .Some(s) = t.take_sound() else { assert false; return }
+    assert s.second == .Some(t.target + t.semis)
+    assert !t.wants_mic()
+    t.tick(5000)
+    t.act(.Answer { semis: t.semis }, 5000)
+    assert t.right == 1
+    t.tick(7000)
+    assert t.phase is .Playing { .. }
+    t.tick(12000)
+    let wrong = if t.semis == 4 { 5 } else { 4 }
+    t.act(.Answer { semis: wrong }, 12000)
+    t.act(.Answer { semis: t.semis }, 12001) // too late
+    t.tick(99000)
+    assert t.phase == .Answered { pick: wrong, until: 0 }
+    assert t.right == 1 && t.total == 2 && t.streak == 0
+    t.act(.Replay, 99000)
+    assert t.take_sound() is .Some(_) && t.phase is .Answered { .. }
+    t.act(.Next, 99001)
+    assert t.total == 2 && t.phase is .Playing { .. }
+}
+
+test "every target fits its range and every question its level" (seed: u64) {
+    for range in [Range.Low, Range.Mid, Range.High] {
+        for level in [Level.Four, Level.Eight, Level.Twelve] {
+            let t = Trainer { mode: .Listen, range, level }
+            t.act(.Start, seed % 1000000)
+            for i in 0u64..20 {
+                assert t.target >= range.lowest() && t.target <= range.lowest() + 16
+                assert level.choices().contains(t.semis)
+                t.act(.Next, 2000000 + i)
+            }
+        }
+    }
+}
+
+test "settings survive a round trip" {
+    let t = Trainer { mode: .Listen, range: .High, tolerance: .Strict, level: .Twelve }
+    let back = Trainer.restore(t.save())
+    assert back.mode == .Listen && back.range == .High && back.tolerance == .Strict && back.level == .Twelve
+    assert Trainer.restore([]).mode == .Sing
+}
+
+test "tracking one hop takes less than the 20 ms it covers" {
+    let t = Tracker.new()
+    let x = sine(220.0, 48000, 0.2)
+    let start = std.perf.now_ns()
+    let n: u64 = 0
+    t.push(x) { _ => n += 1 }
+    let per_hop_ms = (std.perf.now_ns() - start).to_f64() / 1000000.0 / n.to_f64()
+    assert n > 40
+    assert per_hop_ms < 15.0
+}

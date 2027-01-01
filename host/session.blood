@@ -1,0 +1,115 @@
+/// One running app: the screen, the microphone and the speaker, advanced by the platform's loop.
+namespace pitch.host
+
+/// The device's audio (`audio.c`): mono 48 kHz floats. Call it from one thread.
+pub extern service Device {
+    /// 0 when recording, 1 when there is no microphone, 2 when access is refused.
+    fn mic_open() -> i32 = "pt_mic_open"
+    fn mic_close() = "pt_mic_close"
+    /// Copies what was recorded since the last call, without waiting. Negative when the device is gone.
+    fn mic_read(mut out: [f32]) -> i64 = "pt_mic_read"
+    /// Plays `x` now, replacing anything still sounding.
+    fn play(x: [f32]) = "pt_play"
+    fn hush() = "pt_hush"
+}
+
+/// How often a missing microphone is tried again.
+priv const RETRY_MS: u64 = 2000
+priv const CHUNK: u64 = 4800
+
+pub struct Session {
+    pub screen: pitch.view.Screen = pitch.view.Screen {}
+    /// False while the app is in the background: the microphone closes and the exercise stops.
+    pub awake: bool = true
+    /// Whether the system lets the app record. Desktops find out when they open the microphone.
+    pub allowed: bool = true
+    priv tracker: pitch.Tracker = pitch.Tracker.new()
+    priv chunk: Vec<f32> = Vec.filled<f32>(CHUNK, 0.0)
+    priv open: bool = false
+    priv retry_at: u64 = 0
+    priv sounding: bool = false
+}
+
+pub fn Session.new() -> Session { Session {} }
+
+/// Milliseconds on the clock every session uses.
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+/// Whether the loop should keep calling `pump`.
+pub fn Session.busy(s: Session) -> bool { !(s.screen.trainer.phase is .Idle) || s.open || s.sounding }
+
+/// Applies a button press.
+pub fn Session.press(mut s: Session, a: pitch.Act) {
+    s.screen.now = now_ms()
+    pitch.view.on(mut s.screen, a)
+}
+
+priv fn close_mic(mut s: Session) needs { Device } {
+    if s.open { Device.mic_close() }
+    s.open = false
+}
+
+priv fn open_mic(mut s: Session, now: u64) needs { Device } {
+    if !s.allowed { s.screen.mic = .Denied; return }
+    if now < s.retry_at { return }
+    s.screen.mic = match Device.mic_open() { 0 => .Ready, 2 => .Denied, _ => .Missing }
+    s.open = s.screen.mic == .Ready
+    if s.open { s.tracker.reset() } else { s.retry_at = now + RETRY_MS }
+}
+
+/// Feeds everything recorded so far to the trainer. Returns whether there was any, or `.None` when
+/// the device is gone.
+priv fn listen(
+    mut tracker: pitch.Tracker, mut chunk: Vec<f32>, mut trainer: pitch.Trainer, now: u64,
+) -> Option<bool> needs { Device } {
+    let heard = false
+    loop {
+        let n = Device.mic_read(mut chunk.items.slice_mut(0, CHUNK))
+        if n < 0 { return .None }
+        if n == 0 { return .Some(heard) }
+        tracker.push(chunk.view_of()[0..n.to_u64()]) { hz =>
+            trainer.hear(hz, now)
+            heard = true
+        }
+    }
+}
+
+/// Advances the exercise and moves audio. Call about every 15 ms while `busy`. Returns whether to redraw.
+pub fn Session.pump(mut s: Session) -> bool needs { Device } {
+    let now = now_ms()
+    let before = (s.screen.trainer.phase, s.screen.mic)
+    if !s.awake { s.screen.trainer.act(.Stop, now) }
+    s.screen.now = now
+    s.screen.trainer.tick(now)
+
+    let heard = false
+    if s.screen.trainer.wants_mic() {
+        if !s.open { open_mic(mut s, now) }
+        if s.open {
+            let got = listen(mut s.tracker, mut s.chunk, mut s.screen.trainer, now)
+            if got is .Some(h) { heard = h } else {
+                close_mic(mut s)
+                s.screen.mic = .Missing
+                s.retry_at = now + RETRY_MS
+            }
+        }
+    } else {
+        close_mic(mut s)
+        s.retry_at = 0
+    }
+
+    if s.screen.trainer.take_sound() is .Some(sound) {
+        Device.play(pitch.render(sound).view_of())
+        s.sounding = true
+    } else if s.sounding && s.screen.trainer.phase is .Idle {
+        Device.hush()
+        s.sounding = false
+    }
+    heard || before != (s.screen.trainer.phase, s.screen.mic)
+}
+
+/// Releases the audio devices.
+pub fn Session.close(mut s: Session) needs { Device } {
+    close_mic(mut s)
+    Device.hush()
+}

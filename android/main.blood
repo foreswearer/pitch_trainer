@@ -1,0 +1,112 @@
+/// The functions `BloodView` calls, all on its one render thread.
+namespace pitch.android
+
+/// Messages from `MainActivity`: the microphone permission (one byte, 1 when granted) and the lifecycle.
+priv const MIC: i32 = 1
+priv const PAUSE: i32 = 2
+priv const RESUME: i32 = 3
+/// Time between audio polls while an exercise runs.
+priv const POLL_NS: i64 = 15000000
+
+struct App { session: pitch.host.Session }
+
+struct State {
+    app: App
+    surface: ui.android.Surface<pitch.Act>
+    reader: bool = false
+    spoken: Vec<u8> = []
+}
+
+impl ui.App<pitch.Act> for App {
+    fn draw(s: App, mut v: ui.View<pitch.Act>) { pitch.view.draw(s.session.screen, mut v) }
+    fn on(mut s: App, msg: pitch.Act, mut _cmds: ui.Cmds<pitch.Act>) { s.session.press(msg) }
+}
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view" }
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, _reserved: u64) -> i32 needs { Bridge } { Bridge.register(vm) }
+
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 {
+    let session = pitch.host.Session.new()
+    session.screen.trainer = pitch.Trainer.restore(snapshot)
+    std.hot.box_new<State>(State { app: App { session }, surface: ui.android.Surface.new<pitch.Act>(128, .Dark) })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool needs { pitch.host.Device } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    s.app.session.close()
+    std.hot.box_put<State>(handle, move s)
+    std.hot.try_box_drop<State>(handle)
+}
+
+fn external(mut s: State, code: i32, data: [u8]) {
+    match code {
+        MIC => s.app.session.allowed = data.len() == 1 && data[0] == 1
+        PAUSE => s.app.session.awake = false
+        RESUME => s.app.session.awake = true
+        _ => {}
+    }
+}
+
+@export("blood_android_event")
+pub fn event(
+    handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8],
+) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, pitch.host.Device } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    let window_changed = false
+    match kind {
+        ui.android.EV_EXTERNAL => external(mut s, a, text)
+        ui.android.EV_EDGES => {
+            if ui.android.Edges.decode(text) is .Some(e) {
+                let cover = e.combined()
+                s.app.session.screen.top = cover.top
+                s.app.session.screen.bottom = cover.bottom
+                window_changed = true
+            }
+        }
+        ui.android.EV_ACCESS => s.reader = s.surface.reader_enabled(ev)
+        ui.android.EV_ACCESS_ACTION => { let _ = s.surface.scroll_page(ev) }
+        _ => ui.android.route(mut s.surface.inner.window, mut s.app, ev)
+    }
+    s.surface.inner.window.prefer(if reduce_motion { .Instant } else { .Full })
+    if s.app.session.pump() || window_changed { s.surface.inner.window.invalidate() }
+    if kind == ui.engine.EV_TICK {
+        s.surface.step(s.app, handle)
+        if s.reader { s.spoken = s.surface.project_reader([]) }
+        s.surface.show(handle)
+    }
+
+    let flags = s.surface.view_requests(handle, 0, false)
+    let running = !(s.app.session.screen.trainer.phase is .Idle)
+    if running { flags = flags | ui.android.REQ_BACK } // Back stops the exercise first
+    if s.app.session.busy() && s.app.session.awake && (flags & ui.android.REQ_WANTS_FRAME) == 0 {
+        ui.AndroidViewHost.set_wake_delay(handle, POLL_NS)
+    }
+    flags
+}
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    copy_out(s.app.session.screen.trainer.save(), mut out)
+}
+
+/// What a screen reader sees.
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    copy_out(s.spoken.view_of(), mut out)
+}
+
+/// Returns the length of `src`, and copies it when `out` is large enough.
+fn copy_out(src: [u8], mut out: [u8]) -> u64 {
+    if src.len() <= out.len() { for i in 0..src.len() { out[i] = src[i] } }
+    src.len()
+}

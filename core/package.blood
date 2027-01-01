@@ -1,0 +1,6 @@
+/// `pitch`: notes, tones, pitch tracking and exercises. No host access, so all of it is testable.
+Package {
+    name: "pitch"
+    caps: []
+    deps: [Dep { name: "audio", source: .Blood }]
+}

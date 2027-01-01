@@ -1,0 +1,293 @@
+/// The exercises. Hosts feed in actions, pitch readings and the time; the trainer says what to
+/// play through `take_sound`. All times are milliseconds on any monotonic clock.
+namespace pitch
+
+@derive(Copy, Eq, Show) pub enum Mode { Sing, Listen }
+
+/// Where reference notes sit. Lowest notes: F2, C3, F3.
+@derive(Copy, Eq, Show) pub enum Range { Low, Mid, High }
+
+@derive(Copy, Eq, Show) pub enum Tolerance { Easy, Normal, Strict }
+
+/// How many intervals the listening exercise picks from.
+@derive(Copy, Eq, Show) pub enum Level { Four, Eight, Twelve }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    Playing { until: u64 }
+    /// Sing: waiting for the voice. Listen: waiting for an answer.
+    Waiting
+    /// Sing: the note was held. The next one starts at `until`.
+    Held { until: u64 }
+    /// Listen: answered with `pick`. `until` is 0 after a wrong answer, which waits for `Next`.
+    Answered { pick: u32, until: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Start
+    Replay
+    Next
+    Stop
+    Answer { semis: u32 }
+    SetMode { mode: Mode }
+    SetRange { range: Range }
+    SetTolerance { tolerance: Tolerance }
+    SetLevel { level: Level }
+}
+
+/// Readings kept for the trace: 2.4 s at one per 20 ms.
+pub const TRACE: u64 = 120
+pub const HOP_MS: u32 = 20
+/// How long a note must be held in tune.
+pub const HOLD_MS: u32 = 1000
+/// Ignore the microphone this long after playback, so the speaker cannot score points.
+priv const ECHO_MS: u64 = 300
+priv const PAUSE_MS: u64 = 1400
+
+pub struct Trainer {
+    pub mode: Mode = .Sing
+    pub range: Range = .Mid
+    pub tolerance: Tolerance = .Normal
+    pub level: Level = .Four
+    pub phase: Phase = .Idle
+    /// The note to sing, or the first note of the interval.
+    pub target: u32 = 60
+    /// The interval to recognise, in semitones.
+    pub semis: u32 = 7
+    /// The current smoothed deviation, when a voice is heard.
+    pub cents: Option<f32> = .None
+    /// The note being sung.
+    pub sung: Option<u32> = .None
+    /// Progress towards `HOLD_MS`.
+    pub held_ms: u32 = 0
+    /// Average deviation over the last held note.
+    pub average: f32 = 0.0
+    pub right: u32 = 0
+    pub total: u32 = 0
+    pub streak: u32 = 0
+    priv trace: [Option<f32>; 120] = [Option<f32>.None; 120]
+    priv trace_at: u64 = 0
+    priv sum: f32 = 0.0
+    priv count: u32 = 0
+    priv deaf_until: u64 = 0
+    priv rng: u64 = 0x9E3779B97F4A7C15
+    priv sound: Option<Sound> = .None
+}
+
+/// A stopped trainer with default settings.
+pub fn Trainer.new() -> Trainer { Trainer {} }
+
+/// Cents either side of the note that count as in tune.
+pub fn Tolerance.cents(t: Tolerance) -> f32 {
+    match t { .Easy => 50.0, .Normal => 25.0, .Strict => 10.0 }
+}
+
+/// The lowest first note in `r`.
+pub fn Range.lowest(r: Range) -> u32 {
+    match r { .Low => 41, .Mid => 48, .High => 53 }
+}
+
+/// The intervals offered at `l`, in semitones.
+pub fn Level.choices(l: Level) -> Vec<u32> {
+    match l {
+        .Four => [4, 5, 7, 12]
+        .Eight => [2, 3, 4, 5, 7, 8, 9, 12]
+        .Twelve => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    }
+}
+
+pub fn interval_name(semis: u32) -> str {
+    match semis {
+        1 => "Minor 2nd"
+        2 => "Major 2nd"
+        3 => "Minor 3rd"
+        4 => "Major 3rd"
+        5 => "Perfect 4th"
+        6 => "Tritone"
+        7 => "Perfect 5th"
+        8 => "Minor 6th"
+        9 => "Major 6th"
+        10 => "Minor 7th"
+        11 => "Major 7th"
+        _ => "Octave"
+    }
+}
+
+/// Whether the microphone should be open.
+pub fn Trainer.wants_mic(t: Trainer) -> bool { t.mode == .Sing && t.phase != .Idle }
+
+/// What to play now, once.
+pub fn Trainer.take_sound(mut t: Trainer) -> Option<Sound> {
+    let s = t.sound
+    t.sound = .None
+    s
+}
+
+/// The trace entry `i`, oldest first.
+pub fn Trainer.trace_get(t: Trainer, i: u64) -> Option<f32> { t.trace[(t.trace_at + i) % TRACE] }
+
+/// Whether the voice is in tune right now.
+pub fn Trainer.in_tune(t: Trainer) -> bool {
+    if t.cents is .Some(c) { std.f32.abs(c) <= t.tolerance.cents() } else { false }
+}
+
+priv fn random(mut t: Trainer, n: u64) -> u64 {
+    let x = t.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    t.rng = x
+    (x >> 16) % n
+}
+
+priv fn clear_voice(mut t: Trainer) {
+    t.cents = .None
+    t.sung = .None
+    t.held_ms = 0
+    t.sum = 0.0
+    t.count = 0
+    t.trace = [Option<f32>.None; 120]
+    t.trace_at = 0
+}
+
+priv fn play(mut t: Trainer, now: u64) {
+    let s = match t.mode {
+        .Sing => Sound { first: t.target, note_ms: 900 }
+        .Listen => Sound { first: t.target, second: .Some(t.target + t.semis), note_ms: 700 }
+    }
+    t.sound = .Some(s)
+    t.phase = .Playing { until: now + s.duration_ms().to_u64() }
+    t.deaf_until = now + s.duration_ms().to_u64() + ECHO_MS
+    clear_voice(mut t)
+}
+
+priv fn next(mut t: Trainer, now: u64) {
+    let before = t.target
+    while t.target == before { t.target = t.range.lowest() + random(mut t, 17).to_u32() }
+    let picks = t.level.choices()
+    t.semis = picks[random(mut t, picks.len())]
+    play(mut t, now)
+}
+
+priv fn stop(mut t: Trainer) {
+    t.phase = .Idle
+    t.sound = .None
+    clear_voice(mut t)
+}
+
+priv fn restart(mut t: Trainer) {
+    stop(mut t)
+    t.right = 0
+    t.total = 0
+    t.streak = 0
+}
+
+priv fn score(mut t: Trainer, ok: bool) {
+    t.total += 1
+    if ok { t.right += 1; t.streak += 1 } else { t.streak = 0 }
+}
+
+/// Applies a button press.
+pub fn Trainer.act(mut t: Trainer, a: Act, now: u64) {
+    match a {
+        .Start => {
+            if t.phase == .Idle {
+                t.rng = (t.rng ^ (now * 0x2545F491)) | 1
+                next(mut t, now)
+            }
+        }
+        .Replay => if t.phase is .Waiting || t.phase is .Answered { .. } { replay(mut t, now) }
+        .Next => {
+            match t.phase {
+                .Idle => {}
+                .Held { .. } => next(mut t, now)
+                .Answered { .. } => next(mut t, now)
+                _ => { score(mut t, false); next(mut t, now) }
+            }
+        }
+        .Stop => stop(mut t)
+        .Answer { semis } => {
+            let open = t.mode == .Listen && (t.phase is .Waiting || t.phase is .Playing { .. })
+            if open {
+                let ok = semis == t.semis
+                score(mut t, ok)
+                t.phase = .Answered { pick: semis, until: if ok { now + PAUSE_MS } else { 0 } }
+            }
+        }
+        .SetMode { mode } => if t.mode != mode { t.mode = mode; restart(mut t) }
+        .SetRange { range } => if t.range != range { t.range = range; stop(mut t) }
+        .SetTolerance { tolerance } => t.tolerance = tolerance
+        .SetLevel { level } => if t.level != level { t.level = level; restart(mut t) }
+    }
+}
+
+/// Plays the same question again. After an answer it only sounds: the answer stays on screen.
+priv fn replay(mut t: Trainer, now: u64) {
+    let phase = t.phase
+    play(mut t, now)
+    if phase is .Answered { pick, .. } { t.phase = .Answered { pick, until: 0 } }
+}
+
+/// Moves on when a tone or a pause has ended.
+pub fn Trainer.tick(mut t: Trainer, now: u64) {
+    match t.phase {
+        .Playing { until } => if now >= until { t.phase = .Waiting }
+        .Held { until } => if now >= until { next(mut t, now) }
+        .Answered { until, .. } => if until > 0 && now >= until { next(mut t, now) }
+        _ => {}
+    }
+}
+
+/// Takes one 20 ms pitch reading.
+pub fn Trainer.hear(mut t: Trainer, hz: Option<f32>, now: u64) {
+    if t.mode != .Sing || !(t.phase is .Waiting) || now < t.deaf_until { return }
+    if hz is .Some(f) {
+        let raw = cents_off(f, t.target)
+        // Smooth vibrato and jitter, but jump with real note changes.
+        let c = if t.cents is .Some(old) && std.f32.abs(raw - old) < 80.0 { old + (raw - old) * 0.5 } else { raw }
+        t.cents = .Some(c)
+        t.sung = .Some(std.f32.round(midi_of(f)).to_u32())
+    } else {
+        t.cents = .None
+        t.sung = .None
+    }
+    t.trace[t.trace_at] = t.cents
+    t.trace_at = (t.trace_at + 1) % TRACE
+
+    if t.in_tune() {
+        t.held_ms += HOP_MS
+        t.sum += t.cents ?? 0.0
+        t.count += 1
+    } else {
+        t.held_ms = if t.held_ms > HOP_MS * 2 { t.held_ms - HOP_MS * 2 } else { 0 }
+        if t.held_ms == 0 { t.sum = 0.0; t.count = 0 }
+    }
+    if t.held_ms >= HOLD_MS {
+        t.average = t.sum / t.count.to_f32()
+        score(mut t, true)
+        t.phase = .Held { until: now + PAUSE_MS }
+    }
+}
+
+/// The settings in four bytes, for hosts that restore state.
+pub fn Trainer.save(t: Trainer) -> [u8; 4] {
+    [
+        match t.mode { .Sing => 0, .Listen => 1 },
+        match t.range { .Low => 0, .Mid => 1, .High => 2 },
+        match t.tolerance { .Easy => 0, .Normal => 1, .Strict => 2 },
+        match t.level { .Four => 0, .Eight => 1, .Twelve => 2 },
+    ]
+}
+
+/// A stopped trainer with the settings from `save`; anything else gives the defaults.
+pub fn Trainer.restore(b: [u8]) -> Trainer {
+    let t = Trainer {}
+    if b.len() != 4 { return t }
+    t.mode = if b[0] == 1 { .Listen } else { .Sing }
+    t.range = match b[1] { 0 => .Low, 2 => .High, _ => .Mid }
+    t.tolerance = match b[2] { 0 => .Easy, 2 => .Strict, _ => .Normal }
+    t.level = match b[3] { 1 => .Eight, 2 => .Twelve, _ => .Four }
+    t
+}

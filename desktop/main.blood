@@ -1,0 +1,32 @@
+/// The desktop window and its loop.
+namespace pitch_trainer
+
+/// Wait this long for input between audio polls while an exercise runs.
+priv const BUSY_WAIT_MS: u64 = 15
+
+fn shell(_s: pitch.host.Session, mut sh: ui.app.Shell<ui.app.Main, pitch.Act>) {
+    sh.window_with(ui.app.MAIN, "Pitch Trainer", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 420.0, h: 760.0 }
+            min: .Some(ui.Size { w: 320.0, h: 600.0 })
+        }
+    })
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, pitch.host.Device } {
+        let s = pitch.host.Session.new()
+        let r = ui.app.Runner.open<ui.app.Main, pitch.Act>()
+        defer r.close()
+        let opened = false
+        while r.next(mut s, shell,
+            { _, s, mut v => pitch.view.draw(s.screen, mut v) },
+            { mut s, move a, mut _cmds => s.press(a) }) {
+            if r.is_open(ui.app.MAIN) { opened = true } else if !opened { return 2 }
+            if s.pump() { r.invalidate(ui.app.MAIN) }
+            r.set_idle_wait_ms(if s.busy() { BUSY_WAIT_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        }
+        s.close()
+    }
+    0
+}
