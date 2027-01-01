@@ -39,6 +39,7 @@ fn label(mut v: ui.View<pitch.Act>, key: str, text: str, w: f32, size: f32, face
 fn push(mut v: ui.View<pitch.Act>, key: str, text: str, w: f32, h: f32, ink: ui.Color, fill: ui.Color, act: pitch.Act) {
     let st = v.style(ui.Style {
         font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+        text_trim: .Cap // centres one line; without it, native hosts set text from the top of a tall box
         radius: 12.0
         bg: .Some(fill)
         hover_bg: .Some(ui.Color.mix_srgb(fill, paper(), 0.08))
@@ -57,6 +58,7 @@ fn segments(mut v: ui.View<pitch.Act>, key: str, names: [str], at: u64, w: f32, 
             let on = i == at
             let st = v.style(ui.Style {
                 font: ui.Font.aligned(14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                text_trim: .Cap
                 radius: 9.0
                 bg: .Some(if on { chosen() } else { raised() })
                 hover_bg: .Some(chosen())
